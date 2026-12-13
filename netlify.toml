@@ -1,0 +1,8 @@
+# Netlify 部署設定：環境變數 VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY
+# 請在 Netlify 後台 Site configuration → Environment variables 設定
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "20"
