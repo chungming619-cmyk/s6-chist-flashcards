@@ -149,3 +149,13 @@ npm run dev
    ```
    應見到 `teacher_count = 1` 及 `official_card_count = 28`。
 4. **登入檢查**：以 `cmchan` 登入網站，頂部導覽列會出現「老師後台」按鈕；用一般學生帳號登入則不會出現該按鈕，手動進入 `#/teacher` 亦會即時跳回主頁。
+
+---
+
+## 課題完成日期與多輪溫習紀錄設定
+
+如要啟用「課題完成日期紀錄」與「多輪重溫紀錄」功能（含老師後台的完成輪次檢視）：
+
+1. 前往 Supabase 後台 → **SQL Editor** → **New query**。
+2. 貼上 [`SUPABASE_REVIEW_HISTORY_SETUP.sql`](./SUPABASE_REVIEW_HISTORY_SETUP.sql) 全部內容並按 **Run**，見到 `Success. No rows returned` 即完成（可重複執行，不影響既有資料）。
+3. 在 **Table Editor** 確認已建立 `topic_completions` 資料表並標示 **RLS enabled**；學生只可讀取及新增自己的紀錄，無法刪除既有歷史。

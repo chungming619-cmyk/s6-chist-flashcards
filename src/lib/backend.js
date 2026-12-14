@@ -26,6 +26,7 @@ const LS_KEYS = {
   session: 's6hist_preview_session',
   progress: (uid) => `s6hist_preview_progress_${uid}`,
   custom: (uid) => `s6hist_preview_custom_${uid}`,
+  completions: (uid) => `s6hist_preview_completions_${uid}`,
 };
 
 function lsRead(key, fallback) {
@@ -172,6 +173,19 @@ function rowToCustomCard(row) {
   };
 }
 
+function rowToCompletion(row) {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    topicId: row.topic_id,
+    completedAt: row.completed_at,
+    totalCards: row.total_cards ?? 0,
+    masteredCount: row.mastered_count ?? 0,
+    needsReviewCount: row.needs_review_count ?? 0,
+    completionType: row.completion_type || 'full_round',
+  };
+}
+
 // Supabase 每次查詢預設最多回傳 1000 行，需分頁讀取全部
 async function fetchAllRows(table, columns, uid, orderColumn) {
   const pageSize = 1000;
@@ -190,24 +204,71 @@ async function fetchAllRows(table, columns, uid, orderColumn) {
 }
 
 export const db = {
-  /** 讀取學生全部進度及自訂卡片 */
+  /** 讀取學生全部進度、自訂卡片及課題完成紀錄 */
   async loadAll(uid) {
     if (isPreviewMode) {
       await tick();
+      const completions = lsRead(LS_KEYS.completions(uid), []);
+      completions.sort((a, b) => String(b.completedAt || '').localeCompare(String(a.completedAt || '')));
       return {
         progress: lsRead(LS_KEYS.progress(uid), {}),
         customCards: lsRead(LS_KEYS.custom(uid), []),
+        topicCompletions: completions,
       };
     }
-    const [progressRows, customRows] = await Promise.all([
+    const loadCompletions = async () => {
+      try {
+        const rows = await fetchAllRows(
+          'topic_completions',
+          'id,user_id,topic_id,completed_at,total_cards,mastered_count,needs_review_count,completion_type',
+          uid,
+          'completed_at'
+        );
+        return rows.map(rowToCompletion).reverse();
+      } catch (err) {
+        if (isMissingRelation(err)) return [];
+        throw err;
+      }
+    };
+    const [progressRows, customRows, topicCompletions] = await Promise.all([
       fetchAllRows('user_progress', 'card_id,status,review_count,last_reviewed_at', uid),
       fetchAllRows('custom_cards', 'id,topic_id,question,answer,created_at,updated_at', uid, 'created_at'),
+      loadCompletions(),
     ]);
     const progress = {};
     progressRows.forEach((row) => {
       progress[row.card_id] = rowToProgress(row);
     });
-    return { progress, customCards: customRows.map(rowToCustomCard) };
+    return { progress, customCards: customRows.map(rowToCustomCard), topicCompletions };
+  },
+
+  async insertCompletion(uid, record) {
+    if (isPreviewMode) {
+      await tick(30);
+      const list = lsRead(LS_KEYS.completions(uid), []);
+      const next = [record, ...list];
+      lsWrite(LS_KEYS.completions(uid), next);
+      return record;
+    }
+    const { data, error } = await supabase
+      .from('topic_completions')
+      .insert({
+        id: record.id,
+        user_id: uid,
+        topic_id: record.topicId,
+        completed_at: record.completedAt,
+        total_cards: record.totalCards,
+        mastered_count: record.masteredCount,
+        needs_review_count: record.needsReviewCount,
+        completion_type: record.completionType,
+      })
+      .select('id,user_id,topic_id,completed_at,total_cards,mastered_count,needs_review_count,completion_type')
+      .single();
+    if (error) {
+      if (isMissingRelation(error)) return record;
+      throw error;
+    }
+    return rowToCompletion(data);
   },
 
   async upsertProgress(uid, cardId, entry) {
@@ -509,6 +570,7 @@ function buildPreviewTeacherData(currentUserId) {
   const students = [];
   const progress = [];
   const customCards = [];
+  const topicCompletions = [];
 
   // 3 位示範學生
   DEMO_STUDENTS.forEach((s) => {
@@ -572,6 +634,60 @@ function buildPreviewTeacherData(currentUserId) {
     }
   );
 
+  // 示範課題完成與重溫紀錄
+  topicCompletions.push(
+    {
+      id: 'demo-comp-1',
+      userId: 'demo-student-6a03',
+      topicId: 'a_qin',
+      completedAt: iso(now - 18 * day),
+      totalCards: 3,
+      masteredCount: 3,
+      needsReviewCount: 0,
+      completionType: 'initial_mastery',
+    },
+    {
+      id: 'demo-comp-2',
+      userId: 'demo-student-6a03',
+      topicId: 'a_qin',
+      completedAt: iso(now - 9 * day),
+      totalCards: 4,
+      masteredCount: 3,
+      needsReviewCount: 1,
+      completionType: 'full_round',
+    },
+    {
+      id: 'demo-comp-3',
+      userId: 'demo-student-6a03',
+      topicId: 'a_qin',
+      completedAt: iso(now - 2 * day),
+      totalCards: 4,
+      masteredCount: 4,
+      needsReviewCount: 0,
+      completionType: 'full_round',
+    },
+    {
+      id: 'demo-comp-4',
+      userId: 'demo-student-6a03',
+      topicId: 'b_opium_war',
+      completedAt: iso(now - 16 * day),
+      totalCards: 3,
+      masteredCount: 3,
+      needsReviewCount: 0,
+      completionType: 'initial_mastery',
+    },
+    {
+      id: 'demo-comp-5',
+      userId: 'demo-student-6b12',
+      topicId: 'p2_confucius',
+      completedAt: iso(now - 12 * day),
+      totalCards: 3,
+      masteredCount: 3,
+      needsReviewCount: 0,
+      completionType: 'initial_mastery',
+    }
+  );
+
   // 本機已註冊的其他預覽帳號（目前登入者視為老師，不列入）
   const users = lsRead(LS_KEYS.users, {});
   Object.entries(users).forEach(([email, rec]) => {
@@ -589,9 +705,13 @@ function buildPreviewTeacherData(currentUserId) {
     lsRead(LS_KEYS.custom(rec.id), []).forEach((c) => {
       customCards.push({ ...c, userId: rec.id });
     });
+    lsRead(LS_KEYS.completions(rec.id), []).forEach((tc) => {
+      topicCompletions.push({ ...tc, userId: rec.id });
+    });
   });
 
-  return { students, progress, customCards };
+  topicCompletions.sort((a, b) => String(b.completedAt || '').localeCompare(String(a.completedAt || '')));
+  return { students, progress, customCards, topicCompletions };
 }
 
 export const teacher = {
@@ -608,10 +728,19 @@ export const teacher = {
       await tick(120);
       return buildPreviewTeacherData(currentUserId);
     }
-    const [studentRows, progressRows, customRows] = await Promise.all([
+    const loadAllCompletions = async () => {
+      try {
+        return await paginate(() => supabase.rpc('teacher_get_all_topic_completions'));
+      } catch (err) {
+        if (isMissingRelation(err)) return [];
+        throw err;
+      }
+    };
+    const [studentRows, progressRows, customRows, completionRows] = await Promise.all([
       paginate(() => supabase.rpc('teacher_get_students')),
       paginate(() => supabase.rpc('teacher_get_all_progress')),
       paginate(() => supabase.rpc('teacher_get_all_custom_cards')),
+      loadAllCompletions(),
     ]);
     return {
       students: studentRows.map((r) => ({
@@ -637,6 +766,7 @@ export const teacher = {
         createdAt: r.created_at,
         updatedAt: r.updated_at,
       })),
+      topicCompletions: completionRows.map(rowToCompletion),
     };
   },
 

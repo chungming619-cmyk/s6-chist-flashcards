@@ -43,6 +43,7 @@ export default function TeacherPage({ navigate }) {
   const [students, setStudents] = useState([]);
   const [progressRows, setProgressRows] = useState([]);
   const [customCards, setCustomCards] = useState([]);
+  const [topicCompletions, setTopicCompletions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
@@ -57,6 +58,7 @@ export default function TeacherPage({ navigate }) {
         setStudents(res.students);
         setProgressRows(res.progress);
         setCustomCards(res.customCards);
+        setTopicCompletions(res.topicCompletions || []);
         if (isManual) {
           reloadStudentData();
           notify('已重新整理全班數據');
@@ -174,6 +176,7 @@ export default function TeacherPage({ navigate }) {
             progressRows={progressRows}
             customCards={customCards}
             officialCards={officialCards}
+            topicCompletions={topicCompletions}
             onToggleExcluded={handleToggleExcluded}
           />
         ) : activeTab === 'difficulty' ? (

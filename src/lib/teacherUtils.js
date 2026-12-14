@@ -8,7 +8,7 @@
 
 export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
-const hkDateTimeFmt = new Intl.DateTimeFormat('zh-HK', {
+const hkPartsFmt = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Hong_Kong',
   year: 'numeric',
   month: '2-digit',
@@ -18,25 +18,39 @@ const hkDateTimeFmt = new Intl.DateTimeFormat('zh-HK', {
   hour12: false,
 });
 
-const hkDateFmt = new Intl.DateTimeFormat('zh-HK', {
-  timeZone: 'Asia/Hong_Kong',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-});
-
-export function formatHKTime(iso) {
-  if (!iso) return '從未';
+function getHKParts(iso) {
+  if (!iso) return null;
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '從未';
-  return hkDateTimeFmt.format(d);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = Object.fromEntries(hkPartsFmt.formatToParts(d).map((p) => [p.type, p.value]));
+  const hour = parts.hour === '24' ? '00' : parts.hour;
+  return { y: parts.year, m: parts.month, d: parts.day, hh: hour, mm: parts.minute };
 }
 
+/** 香港時間：YYYY/MM/DD HH:mm */
+export function formatHKTime(iso) {
+  const p = getHKParts(iso);
+  return p ? `${p.y}/${p.m}/${p.d} ${p.hh}:${p.mm}` : '從未';
+}
+
+/** 香港日期：YYYY/MM/DD */
 export function formatHKDate(iso) {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
-  return hkDateFmt.format(d);
+  const p = getHKParts(iso);
+  return p ? `${p.y}/${p.m}/${p.d}` : '—';
+}
+
+/** 香港日期鍵（YYYY-MM-DD），用於判斷是否同一天 */
+export function hkDayKey(iso = new Date().toISOString()) {
+  const p = getHKParts(iso);
+  return p ? `${p.y}-${p.m}-${p.d}` : '';
+}
+
+/** 計算指定時間距今相隔日數（四捨五入向下取整） */
+export function daysSince(iso, nowMs = Date.now()) {
+  if (!iso) return null;
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return null;
+  return Math.max(0, Math.floor((nowMs - t) / 86400000));
 }
 
 /** 計算最後活躍時間（取最近一次作答與最近一次登入中較新者；若從未作答則視乎有沒有登入紀錄） */

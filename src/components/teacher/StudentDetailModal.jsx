@@ -1,16 +1,16 @@
 import { useMemo } from 'react';
-import { AlertCircle, BookOpen, Clock, UserRound } from 'lucide-react';
+import { AlertCircle, Award, BookOpen, Clock, UserRound } from 'lucide-react';
 import Modal from '../Modal';
 import AnswerText from '../AnswerText';
 import { TOPICS, getTopic, getSectionLabel } from '../../data/curriculum';
-import { formatHKTime } from '../../lib/teacherUtils';
+import { formatHKDate, formatHKTime } from '../../lib/teacherUtils';
 
 /**
  * 學生個別詳情彈窗：展示該生的「未熟官方題目清單」及「個人自訂問答卡（按課題分組）」
  */
-export default function StudentDetailModal({ open, student, officialCards, progressRows, customCards, onClose }) {
-  const { needsReviewCards, customByTopic } = useMemo(() => {
-    if (!student) return { needsReviewCards: [], customByTopic: [] };
+export default function StudentDetailModal({ open, student, officialCards, progressRows, customCards, topicCompletions = [], onClose }) {
+  const { needsReviewCards, customByTopic, completionsByTopic, totalStudentCompletions } = useMemo(() => {
+    if (!student) return { needsReviewCards: [], customByTopic: [], completionsByTopic: [], totalStudentCompletions: 0 };
 
     const officialMap = Object.fromEntries(officialCards.map((c) => [c.id, c]));
     const needs = progressRows
@@ -34,8 +34,26 @@ export default function StudentDetailModal({ open, student, officialCards, progr
       cards: grouped.get(t.id),
     }));
 
-    return { needsReviewCards: needs, customByTopic: orderedGroups };
-  }, [student, officialCards, progressRows, customCards]);
+    const myComps = topicCompletions
+      .filter((tc) => tc.userId === student.id)
+      .sort((a, b) => String(b.completedAt || '').localeCompare(String(a.completedAt || '')));
+    const compMap = new Map();
+    myComps.forEach((tc) => {
+      if (!compMap.has(tc.topicId)) compMap.set(tc.topicId, []);
+      compMap.get(tc.topicId).push(tc);
+    });
+    const orderedComps = TOPICS.filter((t) => compMap.has(t.id)).map((t) => ({
+      topic: t,
+      records: compMap.get(t.id),
+    }));
+
+    return {
+      needsReviewCards: needs,
+      customByTopic: orderedGroups,
+      completionsByTopic: orderedComps,
+      totalStudentCompletions: myComps.length,
+    };
+  }, [student, officialCards, progressRows, customCards, topicCompletions]);
 
   if (!student) return null;
 
@@ -84,6 +102,45 @@ export default function StudentDetailModal({ open, student, officialCards, progr
             <p className="mt-1 text-xs font-medium text-ink-700">{formatHKTime(student.lastActiveIso)}</p>
           </div>
         </div>
+
+        {/* 課題完成與重溫紀錄 */}
+        <section>
+          <h3 className="flex items-center gap-1.5 text-sm font-semibold text-ink-900">
+            <Award className="h-4 w-4 text-bronze-600" />
+            課題完成與重溫紀錄（累計 {totalStudentCompletions} 輪）
+          </h3>
+          {completionsByTopic.length === 0 ? (
+            <p className="mt-2 rounded-xl border border-paper-line bg-paper/60 px-4 py-3 text-sm text-ink-500">
+              此同學暫未有課題完成紀錄。
+            </p>
+          ) : (
+            <div className="mt-2.5 space-y-2">
+              {completionsByTopic.map(({ topic, records }) => (
+                <div key={topic.id} className="rounded-xl border border-paper-line bg-white p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-ink-900">
+                      {getSectionLabel(topic.section)} · {topic.title}
+                    </span>
+                    <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700">
+                      共完成 {records.length} 次
+                    </span>
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {records.map((r, i) => (
+                      <span
+                        key={r.id}
+                        className="rounded-lg bg-paper px-2.5 py-1 text-xs tabular-nums text-ink-600"
+                        title={formatHKTime(r.completedAt)}
+                      >
+                        第 {records.length - i} 次：{formatHKDate(r.completedAt)}（{r.masteredCount}/{r.totalCards}）
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
 
         {/* 未熟官方題目清單 */}
         <section>

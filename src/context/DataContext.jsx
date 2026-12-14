@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { TOPICS, TOPIC_MAP } from '../data/curriculum';
+import { TOPICS, TOPIC_MAP, getTopic } from '../data/curriculum';
+import { hkDayKey } from '../lib/teacherUtils';
 import { db, official, friendlyError, uuid, newOfficialId } from '../lib/backend';
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
@@ -19,6 +20,7 @@ export function DataProvider({ children }) {
   const [progress, setProgress] = useState({});
   const [customCards, setCustomCards] = useState([]);
   const [officialCards, setOfficialCards] = useState([]);
+  const [topicCompletions, setTopicCompletions] = useState([]);
   const [officialFallback, setOfficialFallback] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
@@ -28,12 +30,15 @@ export function DataProvider({ children }) {
   progressRef.current = progress;
   const customRef = useRef(customCards);
   customRef.current = customCards;
+  const completionsRef = useRef(topicCompletions);
+  completionsRef.current = topicCompletions;
 
   useEffect(() => {
     if (!uid) {
       setProgress({});
       setCustomCards([]);
       setOfficialCards([]);
+      setTopicCompletions([]);
       setLoading(false);
       return;
     }
@@ -42,10 +47,11 @@ export function DataProvider({ children }) {
     setLoadError(null);
     // 官方題庫（雲端 official_cards）與學生個人資料同時載入
     Promise.all([db.loadAll(uid), official.load()])
-      .then(([{ progress: p, customCards: c }, off]) => {
+      .then(([{ progress: p, customCards: c, topicCompletions: tc }, off]) => {
         if (!active) return;
         setProgress(p);
         setCustomCards(c);
+        setTopicCompletions(tc || []);
         setOfficialCards(off.cards);
         setOfficialFallback(off.fallback);
       })
@@ -65,7 +71,23 @@ export function DataProvider({ children }) {
     return [...officialCards, ...validCustom];
   }, [officialCards, customCards]);
 
+  const allCardsRef = useRef(allCards);
+  allCardsRef.current = allCards;
+
   const cardMap = useMemo(() => Object.fromEntries(allCards.map((c) => [c.id, c])), [allCards]);
+
+  // 按課題分組的完成紀錄（每組按時間倒序）
+  const completionsByTopic = useMemo(() => {
+    const map = {};
+    topicCompletions.forEach((r) => {
+      if (!map[r.topicId]) map[r.topicId] = [];
+      map[r.topicId].push(r);
+    });
+    Object.values(map).forEach((arr) => {
+      arr.sort((a, b) => String(b.completedAt || '').localeCompare(String(a.completedAt || '')));
+    });
+    return map;
+  }, [topicCompletions]);
 
   const topicStats = useMemo(() => {
     const stats = Object.fromEntries(
@@ -96,11 +118,36 @@ export function DataProvider({ children }) {
     return { total, mastered, needsReview, unanswered: total - mastered - needsReview };
   }, [topicStats]);
 
+  // ---------- 課題完成／重溫紀錄 ----------
+  const recordTopicCompletion = useCallback(
+    ({ topicId, totalCards, masteredCount, needsReviewCount = 0, completionType = 'full_round' }) => {
+      if (!uid || !topicId) return null;
+      const record = {
+        id: uuid(),
+        userId: uid,
+        topicId,
+        completedAt: new Date().toISOString(),
+        totalCards,
+        masteredCount,
+        needsReviewCount,
+        completionType,
+      };
+      setTopicCompletions((list) => [record, ...list]);
+      db.insertCompletion(uid, record).catch((err) => {
+        setTopicCompletions((list) => list.filter((r) => r.id !== record.id));
+        notify(`未能同步完成紀錄：${friendlyError(err)}`, 'error');
+      });
+      return record;
+    },
+    [uid, notify]
+  );
+
   // ---------- 熟練度 ----------
   const markCard = useCallback(
-    (cardId, status) => {
+    (cardId, status, { skipAutoCompletion = false } = {}) => {
       if (!uid) return;
-      const prev = progressRef.current[cardId];
+      const prevMap = progressRef.current;
+      const prev = prevMap[cardId];
       const entry = {
         status,
         reviewCount: (prev?.reviewCount || 0) + 1,
@@ -117,8 +164,38 @@ export function DataProvider({ children }) {
         });
         notify(`未能同步進度：${friendlyError(err)}`, 'error');
       });
+
+      // 情境 A：由「未達 100%」變成「全課題皆為 mastered」時自動寫入 initial_mastery
+      if (status === 'mastered' && !skipAutoCompletion) {
+        const card = allCardsRef.current.find((c) => c.id === cardId);
+        if (card) {
+          const tCards = allCardsRef.current.filter((c) => c.topicId === card.topicId);
+          if (tCards.length > 0) {
+            const wasAllMastered = tCards.every((c) => prevMap[c.id]?.status === 'mastered');
+            const nowAllMastered = tCards.every((c) => (c.id === cardId ? true : prevMap[c.id]?.status === 'mastered'));
+            if (!wasAllMastered && nowAllMastered) {
+              const existing = completionsRef.current.filter((r) => r.topicId === card.topicId);
+              const today = hkDayKey();
+              const hasTodayInitial = existing.some(
+                (r) => r.completionType === 'initial_mastery' && hkDayKey(r.completedAt) === today
+              );
+              if (existing.length === 0 || !hasTodayInitial) {
+                recordTopicCompletion({
+                  topicId: card.topicId,
+                  totalCards: tCards.length,
+                  masteredCount: tCards.length,
+                  needsReviewCount: 0,
+                  completionType: 'initial_mastery',
+                });
+                const title = getTopic(card.topicId)?.title || '';
+                notify(`恭喜完成《${title}》全部題目！已記下今日完成日期。`);
+              }
+            }
+          }
+        }
+      }
     },
-    [uid, notify]
+    [uid, notify, recordTopicCompletion]
   );
 
   const resetProgress = useCallback(
@@ -286,6 +363,9 @@ export function DataProvider({ children }) {
     cardMap,
     topicStats,
     overall,
+    topicCompletions,
+    completionsByTopic,
+    recordTopicCompletion,
     markCard,
     resetProgress,
     addCustomCard,

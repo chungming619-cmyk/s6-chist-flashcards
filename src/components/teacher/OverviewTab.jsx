@@ -15,6 +15,7 @@ import { SECTIONS, TOPICS, getTopic } from '../../data/curriculum';
 import ProgressBar, { percent } from '../ProgressBar';
 import {
   downloadCSV,
+  formatHKDate,
   formatHKTime,
   getLastActiveMs,
   isActiveWithin7Days,
@@ -29,12 +30,12 @@ const STATUS_FILTERS = [
   { id: 'needs_review', label: '仍有未熟題目' },
 ];
 
-export default function OverviewTab({ students, progressRows, customCards, officialCards, onToggleExcluded }) {
+export default function OverviewTab({ students, progressRows, customCards, officialCards, topicCompletions = [], onToggleExcluded }) {
   const [topicFilter, setTopicFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [showExcluded, setShowExcluded] = useState(false);
   const [search, setSearch] = useState('');
-  const [sortKey, setSortKey] = useState('username'); // 'username' | 'pct' | 'needsReview' | 'lastActive'
+  const [sortKey, setSortKey] = useState('username'); // 'username' | 'pct' | 'needsReview' | 'completions' | 'lastActive'
   const [sortDir, setSortDir] = useState('asc');
   const [selectedStudentId, setSelectedStudentId] = useState(null);
   const [busyId, setBusyId] = useState(null);
@@ -59,6 +60,16 @@ export default function OverviewTab({ students, progressRows, customCards, offic
     customCards.forEach((c) => {
       customCountByUser.set(c.userId, (customCountByUser.get(c.userId) || 0) + 1);
     });
+
+    const completionsByUser = new Map();
+    topicCompletions.forEach((tc) => {
+      if (topicFilter !== 'all' && tc.topicId !== topicFilter) return;
+      if (!completionsByUser.has(tc.userId)) completionsByUser.set(tc.userId, []);
+      completionsByUser.get(tc.userId).push(tc);
+    });
+    completionsByUser.forEach((arr) =>
+      arr.sort((a, b) => String(b.completedAt || '').localeCompare(String(a.completedAt || '')))
+    );
 
     const totalOfficial = scopedOfficial.length;
     const nowMs = Date.now();
@@ -87,6 +98,7 @@ export default function OverviewTab({ students, progressRows, customCards, offic
       const lastActiveMs = getLastActiveMs(lastReviewedAt, s.lastSignInAt);
       const lastActiveIso = lastActiveMs ? new Date(lastActiveMs).toISOString() : null;
       const pct = percent(mastered, totalOfficial);
+      const myCompletions = completionsByUser.get(s.id) || [];
 
       return {
         ...s,
@@ -96,6 +108,8 @@ export default function OverviewTab({ students, progressRows, customCards, offic
         needsReview,
         pct,
         customCount: customCountByUser.get(s.id) || 0,
+        completionCount: myCompletions.length,
+        latestCompletedAt: myCompletions[0]?.completedAt || null,
         lastReviewedAt,
         lastActiveMs: lastActiveMs || 0,
         lastActiveIso,
@@ -104,7 +118,7 @@ export default function OverviewTab({ students, progressRows, customCards, offic
         zeroProgress: mastered + needsReview === 0,
       };
     });
-  }, [students, progressRows, customCards, scopedOfficial.length, scopedOfficialIds, allOfficialIds]);
+  }, [students, progressRows, customCards, topicCompletions, topicFilter, scopedOfficial.length, scopedOfficialIds, allOfficialIds]);
 
   // 頂部總覽統計（自動排除測試帳號）
   const summary = useMemo(() => {
@@ -135,6 +149,7 @@ export default function OverviewTab({ students, progressRows, customCards, offic
     return list.sort((a, b) => {
       if (sortKey === 'pct') return (a.pct - b.pct || a.mastered - b.mastered) * dir;
       if (sortKey === 'needsReview') return (a.needsReview - b.needsReview) * dir;
+      if (sortKey === 'completions') return (a.completionCount - b.completionCount) * dir;
       if (sortKey === 'lastActive') return (a.lastActiveMs - b.lastActiveMs) * dir;
       return a.username.localeCompare(b.username, undefined, { numeric: true }) * dir;
     });
@@ -160,7 +175,19 @@ export default function OverviewTab({ students, progressRows, customCards, offic
 
   const handleExportCSV = () => {
     const topicName = topicFilter === 'all' ? '全部課題' : getTopic(topicFilter)?.title || topicFilter;
-    const headers = ['學生帳號', '篩選範圍', '已掌握題數', '官方總題數', '掌握率(%)', '未熟題數', '自訂卡數', '最後活躍時間(香港)', '是否測試帳號'];
+    const headers = [
+      '學生帳號',
+      '篩選範圍',
+      '已掌握題數',
+      '官方總題數',
+      '掌握率(%)',
+      '未熟題數',
+      '累計完成輪次',
+      '最近完成日期(香港)',
+      '自訂卡數',
+      '最後活躍時間(香港)',
+      '是否測試帳號',
+    ];
     const rows = visibleStudents.map((s) => [
       s.username.toUpperCase(),
       topicName,
@@ -168,6 +195,8 @@ export default function OverviewTab({ students, progressRows, customCards, offic
       s.totalOfficial,
       s.pct,
       s.needsReview,
+      s.completionCount,
+      s.latestCompletedAt ? formatHKDate(s.latestCompletedAt) : '—',
       s.customCount,
       formatHKTime(s.lastActiveIso),
       s.isExcluded ? '是' : '否',
@@ -289,6 +318,14 @@ export default function OverviewTab({ students, progressRows, customCards, offic
                   <th className="px-4 py-3">
                     <SortBtn label="未熟題數" active={sortKey === 'needsReview'} dir={sortDir} onClick={() => toggleSort('needsReview')} />
                   </th>
+                  <th className="px-4 py-3">
+                    <SortBtn
+                      label={topicFilter === 'all' ? '累計完成輪次' : '本課重溫'}
+                      active={sortKey === 'completions'}
+                      dir={sortDir}
+                      onClick={() => toggleSort('completions')}
+                    />
+                  </th>
                   <th className="px-4 py-3">自訂卡</th>
                   <th className="px-4 py-3">
                     <SortBtn label="最後活躍時間（香港）" active={sortKey === 'lastActive'} dir={sortDir} onClick={() => toggleSort('lastActive')} />
@@ -337,6 +374,20 @@ export default function OverviewTab({ students, progressRows, customCards, offic
                         <span className="text-xs text-ink-300">0</span>
                       )}
                     </td>
+                    <td className="px-4 py-3 whitespace-nowrap text-xs tabular-nums">
+                      {s.completionCount > 0 ? (
+                        <div>
+                          <span className="rounded-full bg-bronze-50 px-2 py-0.5 font-medium text-bronze-700 ring-1 ring-bronze-100">
+                            {s.completionCount} 次
+                          </span>
+                          {topicFilter !== 'all' && s.latestCompletedAt && (
+                            <p className="mt-1 text-[11px] text-ink-400">{formatHKDate(s.latestCompletedAt)}</p>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-ink-300">0</span>
+                      )}
+                    </td>
                     <td className="px-4 py-3 text-xs tabular-nums text-ink-600">{s.customCount}</td>
                     <td className="px-4 py-3 whitespace-nowrap text-xs text-ink-500">{formatHKTime(s.lastActiveIso)}</td>
                     <td className="px-4 py-3 text-right">
@@ -377,6 +428,7 @@ export default function OverviewTab({ students, progressRows, customCards, offic
         officialCards={officialCards}
         progressRows={progressRows}
         customCards={customCards}
+        topicCompletions={topicCompletions}
         onClose={() => setSelectedStudentId(null)}
       />
     </div>

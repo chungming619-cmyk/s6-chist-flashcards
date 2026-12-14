@@ -14,13 +14,19 @@ import {
   Inbox,
   PartyPopper,
   Home,
+  Award,
+  History,
+  Sparkles,
+  Clock,
 } from 'lucide-react';
 import { useData } from '../context/DataContext';
 import { getTopic, getSectionLabel, TOPICS } from '../data/curriculum';
-import ProgressBar from '../components/ProgressBar';
+import ProgressBar, { percent } from '../components/ProgressBar';
 import AnswerText from '../components/AnswerText';
 import CardModal from '../components/CardModal';
 import ConfirmDialog from '../components/ConfirmDialog';
+import CompletionHistoryModal from '../components/CompletionHistoryModal';
+import { formatHKDate, formatHKTime } from '../lib/teacherUtils';
 
 const FILTERS = [
   { id: 'all', label: '全部題目' },
@@ -49,8 +55,9 @@ function matchesFilter(card, status, filter) {
  * 溫習頁
  * mode = 'topic'：單一課題；mode = 'review'：跨課題重溫所有未熟題目
  *
- * 每一輪溫習會先「拍下」題目清單（sessionIds），之後標記熟練度不會令清單跳動；
- * 只有在切換篩選／洗牌／重新開始，或新增／刪除自訂卡片時才會更新清單。
+ * 支援兩種單課題溫習模式：
+ * 1. 一般模式：依篩選條件拍下本輪清單（sessionIds），首次達至 100% 掌握時由 DataContext 自動記錄 initial_mastery。
+ * 2. 新一輪重溫模式（reviewRound）：不清除 user_progress，逐題作答該課題全部題目，全部答完才寫入 full_round 紀錄。
  */
 export default function StudyPage({ mode, topicId, navigate }) {
   const isReview = mode === 'review';
@@ -61,6 +68,8 @@ export default function StudyPage({ mode, topicId, navigate }) {
     progress,
     topicStats,
     overall,
+    completionsByTopic,
+    recordTopicCompletion,
     markCard,
     resetProgress,
     addCustomCard,
@@ -77,6 +86,11 @@ export default function StudyPage({ mode, topicId, navigate }) {
   const [roundStats, setRoundStats] = useState({ mastered: 0, needs: 0 });
   const [modal, setModal] = useState(null); // { card: null | card }
   const [confirm, setConfirm] = useState(null); // { type: 'reset' } | { type: 'delete', card }
+  const [historyOpen, setHistoryOpen] = useState(false);
+
+  // 新一輪重溫模式狀態（只用於單一課題）
+  // null | { roundNumber, queueIds, index, results: { [cardId]: status }, completedRecord: null | record }
+  const [reviewRound, setReviewRound] = useState(null);
 
   // ---------- refs（供 effect 讀取最新值而不觸發重算）----------
   const progressRef = useRef(progress);
@@ -93,11 +107,25 @@ export default function StudyPage({ mode, topicId, navigate }) {
   const customKey = isReview ? '' : topicCards.filter((c) => c.source === 'custom').map((c) => c.id).join(',');
   const baseKey = `${filter}|${shuffle}|${round}`;
 
-  // ---------- 目前顯示的卡片 ----------
-  const cards = useMemo(() => sessionIds.map((id) => cardMap[id]).filter(Boolean), [sessionIds, cardMap]);
-  const safeIndex = Math.min(index, cards.length);
+  const topicCompletions = useMemo(
+    () => (isReview ? [] : completionsByTopic[topicId] || []),
+    [isReview, completionsByTopic, topicId]
+  );
+  const completedCount = topicCompletions.length;
+  const latestCompletion = topicCompletions[0] || null;
+
+  // ---------- 目前顯示的卡片（依一般模式或新一輪重溫模式決定）----------
+  const inReviewRound = !!reviewRound;
+
+  const cards = useMemo(() => {
+    const ids = inReviewRound ? reviewRound.queueIds : sessionIds;
+    return ids.map((id) => cardMap[id]).filter(Boolean);
+  }, [inReviewRound, reviewRound, sessionIds, cardMap]);
+
+  const activeIndex = inReviewRound ? reviewRound.index : index;
+  const safeIndex = Math.min(activeIndex, cards.length);
   const card = cards[safeIndex] || null;
-  const finished = cards.length > 0 && safeIndex >= cards.length;
+  const finished = inReviewRound ? !!reviewRound.completedRecord : cards.length > 0 && safeIndex >= cards.length;
 
   const currentIdRef = useRef(null);
   currentIdRef.current = card?.id ?? null;
@@ -105,7 +133,7 @@ export default function StudyPage({ mode, topicId, navigate }) {
   indexRef.current = safeIndex;
   const prevBaseKey = useRef(null);
 
-  // ---------- 建立／更新本輪題目清單 ----------
+  // ---------- 建立／更新一般模式題目清單 ----------
   useEffect(() => {
     const p = progressRef.current;
     let pool = isReview
@@ -144,28 +172,100 @@ export default function StudyPage({ mode, topicId, navigate }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [baseKey, customKey, isReview, topicId]);
 
+  // ---------- 開始／退出「新一輪重溫模式」----------
+  const startReviewRound = useCallback(() => {
+    if (isReview || topicCards.length === 0) return;
+    const ids = topicCards.map((c) => c.id);
+    const queueIds = shuffle ? shuffled(ids) : ids;
+    setReviewRound({
+      roundNumber: completedCount + 1,
+      queueIds,
+      index: 0,
+      results: {},
+      completedRecord: null,
+    });
+    setRevealed(false);
+  }, [isReview, topicCards, shuffle, completedCount]);
+
+  const exitReviewRound = useCallback((nextFilter) => {
+    setReviewRound(null);
+    setRevealed(false);
+    if (nextFilter) {
+      setFilter(nextFilter);
+      setRound((r) => r + 1);
+    }
+  }, []);
+
   // ---------- 動作 ----------
   const reveal = useCallback(() => {
     if (card) setRevealed(true);
   }, [card]);
 
   const goNext = useCallback(() => {
+    if (inReviewRound) {
+      if (safeIndex < cards.length - 1) {
+        setReviewRound((rr) => (rr ? { ...rr, index: safeIndex + 1 } : null));
+        setRevealed(false);
+      }
+      return;
+    }
     if (safeIndex < cards.length) {
       setIndex(safeIndex + 1);
       setRevealed(false);
     }
-  }, [safeIndex, cards.length]);
+  }, [inReviewRound, safeIndex, cards.length]);
 
   const goPrev = useCallback(() => {
-    if (safeIndex > 0) {
+    if (safeIndex <= 0) return;
+    if (inReviewRound) {
+      setReviewRound((rr) => (rr ? { ...rr, index: safeIndex - 1 } : null));
+    } else {
       setIndex(safeIndex - 1);
-      setRevealed(false);
     }
-  }, [safeIndex]);
+    setRevealed(false);
+  }, [inReviewRound, safeIndex]);
 
   const mark = useCallback(
     (status) => {
       if (!card || !revealed) return;
+
+      if (inReviewRound) {
+        // 新一輪重溫模式：更新 user_progress，但跳過情境 A 的自動 initial_mastery
+        markCard(card.id, status, { skipAutoCompletion: true });
+
+        const nextResults = { ...reviewRound.results, [card.id]: status };
+        const validIds = reviewRound.queueIds.filter((id) => !!cardMap[id]);
+        const isLast = safeIndex >= validIds.length - 1;
+        const allAnswered = validIds.every((id) => !!nextResults[id]);
+
+        if (isLast && allAnswered) {
+          let masteredCount = 0;
+          let needsReviewCount = 0;
+          validIds.forEach((id) => {
+            if (nextResults[id] === 'mastered') masteredCount += 1;
+            else needsReviewCount += 1;
+          });
+          const rec = recordTopicCompletion({
+            topicId,
+            totalCards: validIds.length,
+            masteredCount,
+            needsReviewCount,
+            completionType: 'full_round',
+          });
+          setReviewRound((rr) => (rr ? { ...rr, results: nextResults, index: validIds.length, completedRecord: rec } : null));
+        } else {
+          // 找出下一張未作答的卡片，或順序前進一題
+          let nextIdx = safeIndex + 1;
+          if (nextIdx >= validIds.length) {
+            const firstUnanswered = validIds.findIndex((id) => !nextResults[id]);
+            nextIdx = firstUnanswered >= 0 ? firstUnanswered : validIds.length - 1;
+          }
+          setReviewRound((rr) => (rr ? { ...rr, results: nextResults, index: nextIdx } : null));
+        }
+        setRevealed(false);
+        return;
+      }
+
       markCard(card.id, status);
       setRoundStats((s) =>
         status === 'mastered' ? { ...s, mastered: s.mastered + 1 } : { ...s, needs: s.needs + 1 }
@@ -173,7 +273,7 @@ export default function StudyPage({ mode, topicId, navigate }) {
       setIndex(safeIndex + 1);
       setRevealed(false);
     },
-    [card, revealed, markCard, safeIndex]
+    [card, revealed, inReviewRound, markCard, reviewRound, cardMap, safeIndex, recordTopicCompletion, topicId]
   );
 
   const restartRound = (nextFilter) => {
@@ -183,7 +283,7 @@ export default function StudyPage({ mode, topicId, navigate }) {
 
   // ---------- 鍵盤快捷鍵 ----------
   const keyRef = useRef({});
-  keyRef.current = { reveal, mark, revealed, blocked: !!modal || !!confirm };
+  keyRef.current = { reveal, mark, revealed, blocked: !!modal || !!confirm || historyOpen };
 
   useEffect(() => {
     const onKey = (e) => {
@@ -223,6 +323,7 @@ export default function StudyPage({ mode, topicId, navigate }) {
   const handleConfirm = () => {
     if (confirm?.type === 'reset') {
       resetProgress(topicCards.map((c) => c.id));
+      setReviewRound(null);
       setRound((r) => r + 1);
     } else if (confirm?.type === 'delete') {
       deleteCustomCard(confirm.card.id);
@@ -232,6 +333,9 @@ export default function StudyPage({ mode, topicId, navigate }) {
 
   // ---------- 統計 ----------
   const stats = isReview ? null : topicStats[topicId];
+  const isAllMastered = !isReview && stats.total > 0 && stats.mastered === stats.total;
+  const canStartReviewRound = !isReview && stats.total > 0 && (isAllMastered || completedCount > 0);
+
   const filterCounts = useMemo(() => {
     const counts = { all: 0, needs_review: 0, unanswered: 0, custom: 0 };
     topicCards.forEach((c) => {
@@ -267,6 +371,7 @@ export default function StudyPage({ mode, topicId, navigate }) {
         </button>
       </div>
 
+      {/* 進度條 */}
       <div className="mt-3 flex items-center gap-3">
         {isReview ? (
           <>
@@ -283,55 +388,130 @@ export default function StudyPage({ mode, topicId, navigate }) {
         )}
       </div>
 
-      {/* ===== 篩選與控制列 ===== */}
-      <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        {!isReview ? (
-          <div className="-mx-4 no-scrollbar overflow-x-auto px-4 sm:mx-0 sm:px-0">
-            <div className="inline-flex gap-1 rounded-xl bg-ink-50 p-1" role="tablist" aria-label="狀態篩選">
-              {FILTERS.map((f) => (
-                <button
-                  key={f.id}
-                  role="tab"
-                  aria-selected={filter === f.id}
-                  onClick={() => setFilter(f.id)}
-                  className={`whitespace-nowrap rounded-lg px-3 py-1.5 text-sm font-medium transition ${
-                    filter === f.id ? 'bg-white text-ink-900 shadow-sm' : 'text-ink-500 hover:text-ink-700'
-                  }`}
-                >
-                  {f.label}
-                  <span className="ml-1 text-xs tabular-nums text-ink-400">{filterCounts[f.id]}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          <div />
-        )}
-
-        <div className="flex items-center justify-between gap-2 sm:justify-end">
+      {/* 單課題：溫習歷程摘要列 */}
+      {!isReview && (
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
           <button
-            role="switch"
-            aria-checked={shuffle}
-            onClick={() => setShuffle((v) => !v)}
-            className={`btn px-3 py-1.5 ${
-              shuffle ? 'bg-ink-800 text-white hover:bg-ink-700' : 'border border-paper-line bg-paper-card text-ink-600 hover:bg-white'
-            }`}
+            onClick={() => setHistoryOpen(true)}
+            className="inline-flex items-center gap-2 rounded-lg bg-paper-card px-2.5 py-1.5 text-ink-600 ring-1 ring-paper-line transition hover:bg-white hover:text-ink-900"
           >
-            <Shuffle className="h-4 w-4" />
-            隨機出題{shuffle ? '：開' : '：關'}
+            <History className="h-3.5 w-3.5 text-bronze-600" />
+            <span>
+              已重溫 <strong className="text-ink-900">{completedCount}</strong> 次
+            </span>
+            {latestCompletion && (
+              <>
+                <span className="text-ink-300">·</span>
+                <span className="tabular-nums text-ink-500">最近完成：{formatHKDate(latestCompletion.completedAt)}</span>
+              </>
+            )}
+            <span className="text-bronze-600 underline-offset-2 hover:underline">查看歷程</span>
           </button>
-          {!isReview && (
+
+          {canStartReviewRound && !inReviewRound && !isAllMastered && (
             <button
-              onClick={() => setConfirm({ type: 'reset' })}
-              className="btn-ghost px-3 py-1.5 text-ink-500"
-              disabled={stats.mastered + stats.needsReview === 0}
+              onClick={startReviewRound}
+              className="btn border border-bronze-100 bg-bronze-50 px-3 py-1.5 text-xs font-medium text-bronze-700 hover:bg-bronze-100"
             >
-              <RotateCcw className="h-4 w-4" />
-              重置本課題進度
+              <Sparkles className="h-3.5 w-3.5" />
+              再溫一次（開始第 {completedCount + 1} 輪重溫）
             </button>
           )}
         </div>
-      </div>
+      )}
+
+      {/* 單課題已 100% 掌握時的鼓勵橫幅 */}
+      {isAllMastered && !inReviewRound && (
+        <div className="mt-4 flex flex-col gap-3 rounded-2xl border border-emerald-200 bg-emerald-50/80 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-2.5">
+            <Award className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700" />
+            <div>
+              <p className="text-sm font-semibold text-emerald-900">
+                你已掌握本課題全部題目！建議定期重溫鞏固記憶
+              </p>
+              <p className="mt-0.5 text-xs text-emerald-800/80">
+                新一輪重溫不會清除原有進度，完成全課全部題目後會記下新的重溫日期。
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={startReviewRound}
+            className="btn shrink-0 bg-emerald-700 px-4 py-2.5 text-sm text-white hover:bg-emerald-800"
+          >
+            <Sparkles className="h-4 w-4" />
+            開始第 {completedCount + 1} 輪重溫
+          </button>
+        </div>
+      )}
+
+      {/* 新一輪重溫進行中狀態列 */}
+      {inReviewRound && !finished && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-bronze-100 bg-bronze-50 px-4 py-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-bronze-700">
+            <Sparkles className="h-4 w-4 shrink-0" />
+            <span>
+              第 {reviewRound.roundNumber} 輪重溫進行中：第 {safeIndex + 1} / {cards.length} 題
+            </span>
+          </div>
+          <button onClick={() => exitReviewRound()} className="btn-ghost px-2.5 py-1 text-xs text-ink-600">
+            退出重溫
+          </button>
+        </div>
+      )}
+
+      {/* ===== 篩選與控制列（新一輪重溫進行中時收起篩選，保留專注）===== */}
+      {!inReviewRound && (
+        <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          {!isReview ? (
+            <div className="-mx-4 no-scrollbar overflow-x-auto px-4 sm:mx-0 sm:px-0">
+              <div className="inline-flex gap-1 rounded-xl bg-ink-50 p-1" role="tablist" aria-label="狀態篩選">
+                {FILTERS.map((f) => (
+                  <button
+                    key={f.id}
+                    role="tab"
+                    aria-selected={filter === f.id}
+                    onClick={() => setFilter(f.id)}
+                    className={`whitespace-nowrap rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+                      filter === f.id ? 'bg-white text-ink-900 shadow-sm' : 'text-ink-500 hover:text-ink-700'
+                    }`}
+                  >
+                    {f.label}
+                    <span className="ml-1 text-xs tabular-nums text-ink-400">{filterCounts[f.id]}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div />
+          )}
+
+          <div className="flex items-center justify-between gap-2 sm:justify-end">
+            <button
+              role="switch"
+              aria-checked={shuffle}
+              onClick={() => setShuffle((v) => !v)}
+              className={`btn px-3 py-1.5 ${
+                shuffle
+                  ? 'bg-ink-800 text-white hover:bg-ink-700'
+                  : 'border border-paper-line bg-paper-card text-ink-600 hover:bg-white'
+              }`}
+            >
+              <Shuffle className="h-4 w-4" />
+              隨機出題{shuffle ? '：開' : '：關'}
+            </button>
+            {!isReview && (
+              <button
+                onClick={() => setConfirm({ type: 'reset' })}
+                className="btn-ghost px-3 py-1.5 text-ink-500"
+                disabled={stats.mastered + stats.needsReview === 0}
+              >
+                <RotateCcw className="h-4 w-4" />
+                重置本課題進度
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* ===== 主體 ===== */}
       <div className="mt-5">
@@ -346,22 +526,41 @@ export default function StudyPage({ mode, topicId, navigate }) {
             showAllAvailable={!isReview && filter !== 'all'}
           />
         ) : finished ? (
-          <FinishedState
-            isReview={isReview}
-            stats={roundStats}
-            total={cards.length}
-            needsInScope={isReview ? overall.needsReview : stats.needsReview}
-            onRestart={() => restartRound()}
-            onReviewNeeds={() => restartRound('needs_review')}
-            onHome={() => navigate('/')}
-            onAdd={openNew}
-          />
+          inReviewRound ? (
+            <ReviewRoundFinished
+              topicTitle={topic?.title}
+              roundNumber={reviewRound.roundNumber}
+              record={reviewRound.completedRecord}
+              onReviewNeeds={() => exitReviewRound('needs_review')}
+              onAgain={startReviewRound}
+              onHome={() => navigate('/')}
+            />
+          ) : (
+            <FinishedState
+              isReview={isReview}
+              stats={roundStats}
+              total={cards.length}
+              needsInScope={isReview ? overall.needsReview : stats.needsReview}
+              canStartReviewRound={canStartReviewRound}
+              nextRoundNumber={completedCount + 1}
+              onStartReviewRound={startReviewRound}
+              onRestart={() => restartRound()}
+              onReviewNeeds={() => restartRound('needs_review')}
+              onHome={() => navigate('/')}
+              onAdd={openNew}
+            />
+          )
         ) : (
           <>
-            <div className="mb-2 text-xs text-ink-400">
+            <div className="mb-2 flex items-center justify-between text-xs text-ink-400">
               <span className="tabular-nums">
                 第 {safeIndex + 1} / {cards.length} 題
               </span>
+              {inReviewRound && (
+                <span className="tabular-nums text-bronze-600">
+                  本輪已作答 {Object.keys(reviewRound.results).length} / {cards.length} 題
+                </span>
+              )}
             </div>
 
             <FlashCard
@@ -410,10 +609,21 @@ export default function StudyPage({ mode, topicId, navigate }) {
                 <ChevronLeft className="h-4 w-4" />
                 上一題
               </button>
-              <button onClick={goNext} className="btn-ghost px-3 py-2">
-                {safeIndex === cards.length - 1 ? '完成本輪' : '下一題'}
-                <ChevronRight className="h-4 w-4" />
-              </button>
+              {inReviewRound ? (
+                <button
+                  onClick={goNext}
+                  disabled={safeIndex >= cards.length - 1}
+                  className="btn-ghost px-3 py-2"
+                >
+                  下一題
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              ) : (
+                <button onClick={goNext} className="btn-ghost px-3 py-2">
+                  {safeIndex === cards.length - 1 ? '完成本輪' : '下一題'}
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              )}
             </div>
 
             <p className="mt-4 hidden text-center text-xs text-ink-300 sm:block">
@@ -431,13 +641,22 @@ export default function StudyPage({ mode, topicId, navigate }) {
         onSave={handleSave}
       />
 
+      {!isReview && (
+        <CompletionHistoryModal
+          open={historyOpen}
+          topicId={topicId}
+          completions={topicCompletions}
+          onClose={() => setHistoryOpen(false)}
+        />
+      )}
+
       <ConfirmDialog
         open={!!confirm}
         danger
         title={confirm?.type === 'reset' ? '重置本課題進度？' : '刪除此自訂問答卡？'}
         message={
           confirm?.type === 'reset'
-            ? `「${topic?.title}」所有題目的「已掌握／未熟」紀錄將會清除，題目（包括自訂卡片）會保留。此操作無法復原。`
+            ? `「${topic?.title}」所有題目的「已掌握／未熟」紀錄將會清除，題目（包括自訂卡片）與過往完成歷史會保留。此操作無法復原。`
             : '刪除後無法復原，該卡的溫習紀錄亦會一併清除。'
         }
         confirmText={confirm?.type === 'reset' ? '確定重置' : '確定刪除'}
@@ -543,7 +762,71 @@ function FlashCard({ card, status, revealed, onReveal, showTopic, onEdit, onDele
 }
 
 // ============================================================
-//  空狀態／完成狀態
+//  新一輪重溫完成畫面
+// ============================================================
+function ReviewRoundFinished({ topicTitle, roundNumber, record, onReviewNeeds, onAgain, onHome }) {
+  const mastered = record?.masteredCount ?? 0;
+  const needs = record?.needsReviewCount ?? 0;
+  const total = record?.totalCards ?? mastered + needs;
+  const rate = percent(mastered, total);
+
+  return (
+    <div className="panel px-6 py-10 text-center animate-pop">
+      <PartyPopper className="mx-auto h-11 w-11 text-emerald-600" />
+      <h2 className="mt-3 text-xl font-bold text-ink-900">
+        恭喜完成！這是你第 {roundNumber} 次完成《{topicTitle}》
+      </h2>
+      <p className="mt-2 inline-flex items-center gap-1.5 text-xs text-ink-500">
+        <Clock className="h-3.5 w-3.5" />
+        完成時間（香港）：{formatHKTime(record?.completedAt)}
+      </p>
+
+      <div className="mx-auto mt-5 grid max-w-sm grid-cols-3 gap-2.5">
+        <div className="rounded-xl bg-paper px-3 py-3">
+          <p className="text-2xl font-bold tabular-nums text-ink-900">{rate}%</p>
+          <p className="text-xs text-ink-500">本輪掌握率</p>
+        </div>
+        <div className="rounded-xl bg-emerald-50 px-3 py-3">
+          <p className="text-2xl font-bold tabular-nums text-emerald-700">{mastered}</p>
+          <p className="text-xs text-emerald-800">已掌握</p>
+        </div>
+        <div className="rounded-xl bg-orange-50 px-3 py-3">
+          <p className="text-2xl font-bold tabular-nums text-orange-600">{needs}</p>
+          <p className="text-xs text-orange-800">未熟／答錯</p>
+        </div>
+      </div>
+
+      <div className="mt-7 flex flex-wrap justify-center gap-2">
+        {needs > 0 ? (
+          <>
+            <button onClick={onReviewNeeds} className="btn bg-orange-600 text-white hover:bg-orange-700">
+              <RotateCcw className="h-4 w-4" />
+              立即補溫本輪未熟題目（{needs}）
+            </button>
+            <button onClick={onHome} className="btn-secondary">
+              <Home className="h-4 w-4" />
+              返回主頁
+            </button>
+          </>
+        ) : (
+          <>
+            <button onClick={onHome} className="btn-primary">
+              <Home className="h-4 w-4" />
+              返回主頁
+            </button>
+            <button onClick={onAgain} className="btn-secondary">
+              <Sparkles className="h-4 w-4" />
+              再溫多一次
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+//  空狀態／一般完成狀態
 // ============================================================
 function EmptyState({ isReview, topicEmpty, filterLabel, onShowAll, onAdd, onHome, showAllAvailable }) {
   if (isReview) {
@@ -583,7 +866,19 @@ function EmptyState({ isReview, topicEmpty, filterLabel, onShowAll, onAdd, onHom
   );
 }
 
-function FinishedState({ isReview, stats, total, needsInScope, onRestart, onReviewNeeds, onHome, onAdd }) {
+function FinishedState({
+  isReview,
+  stats,
+  total,
+  needsInScope,
+  canStartReviewRound,
+  nextRoundNumber,
+  onStartReviewRound,
+  onRestart,
+  onReviewNeeds,
+  onHome,
+  onAdd,
+}) {
   const answered = stats.mastered + stats.needs;
   return (
     <div className="panel px-6 py-10 text-center">
@@ -607,6 +902,12 @@ function FinishedState({ isReview, stats, total, needsInScope, onRestart, onRevi
           <button onClick={isReview ? onRestart : onReviewNeeds} className="btn bg-orange-600 text-white hover:bg-orange-700">
             <RotateCcw className="h-4 w-4" />
             {isReview ? `再重溫餘下 ${needsInScope} 題未熟` : `只溫未熟題目（${needsInScope}）`}
+          </button>
+        )}
+        {!isReview && canStartReviewRound && (
+          <button onClick={onStartReviewRound} className="btn bg-emerald-700 text-white hover:bg-emerald-800">
+            <Sparkles className="h-4 w-4" />
+            再溫一次（第 {nextRoundNumber} 輪）
           </button>
         )}
         {!isReview && (
