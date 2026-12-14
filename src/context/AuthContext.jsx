@@ -1,11 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { auth } from '../lib/backend';
+import { auth, teacher } from '../lib/backend';
 
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [initializing, setInitializing] = useState(true);
+  // null = 檢查中；true / false = 是否老師（由伺服器 is_teacher() 判斷）
+  const [isTeacher, setIsTeacher] = useState(null);
 
   useEffect(() => {
     let active = true;
@@ -27,12 +29,28 @@ export function AuthProvider({ children }) {
     };
   }, []);
 
+  useEffect(() => {
+    if (!user?.id) {
+      setIsTeacher(false);
+      return;
+    }
+    let active = true;
+    setIsTeacher(null);
+    teacher
+      .isTeacher()
+      .then((v) => active && setIsTeacher(v))
+      .catch(() => active && setIsTeacher(false));
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
   const signIn = useCallback((username, password) => auth.signIn(username, password), []);
   const signUp = useCallback((username, password) => auth.signUp(username, password), []);
   const signOut = useCallback(() => auth.signOut(), []);
 
   return (
-    <AuthContext.Provider value={{ user, initializing, signIn, signUp, signOut }}>
+    <AuthContext.Provider value={{ user, initializing, isTeacher, signIn, signUp, signOut }}>
       {children}
     </AuthContext.Provider>
   );

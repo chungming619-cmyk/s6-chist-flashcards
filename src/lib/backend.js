@@ -7,6 +7,7 @@
  */
 import { supabase, isPreviewMode } from './supabase';
 import { toEmail, toUsername, normalizeUsername } from './account';
+import { officialCards as bundledOfficialCards } from '../data/officialCards';
 
 // ---------- 共用工具 ----------
 export function uuid() {
@@ -312,5 +313,351 @@ export const db = {
     if (error) throw error;
     // 同時清除該卡的熟練度紀錄（失敗亦不影響，因孤立紀錄會被忽略）
     await supabase.from('user_progress').delete().eq('user_id', uid).eq('card_id', id);
+  },
+};
+
+// ============================================================
+//  官方題庫（雲端 public.official_cards；預覽模式用 localStorage）
+// ============================================================
+const LS_OFFICIAL = 's6hist_preview_official';
+const LS_EXCLUDED = 's6hist_preview_excluded';
+
+// 通用分頁讀取：makeQuery() 每次回傳新的查詢（可為 rpc）
+async function paginate(makeQuery) {
+  const pageSize = 1000;
+  let from = 0;
+  const rows = [];
+  for (;;) {
+    const { data, error } = await makeQuery().range(from, from + pageSize - 1);
+    if (error) throw error;
+    rows.push(...(data || []));
+    if (!data || data.length < pageSize) break;
+    from += pageSize;
+  }
+  return rows;
+}
+
+function bundledOfficial() {
+  const order = {};
+  return bundledOfficialCards.map((c) => {
+    order[c.topicId] = (order[c.topicId] || 0) + 1;
+    return { ...c, sortOrder: order[c.topicId], createdAt: null, updatedAt: null };
+  });
+}
+
+function rowToOfficial(row) {
+  return {
+    id: row.id,
+    topicId: row.topic_id,
+    question: row.question,
+    answer: row.answer,
+    sortOrder: row.sort_order ?? 0,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    source: 'official',
+  };
+}
+
+function compareOfficial(a, b) {
+  return (
+    (a.sortOrder ?? 0) - (b.sortOrder ?? 0) ||
+    String(a.createdAt || '').localeCompare(String(b.createdAt || '')) ||
+    a.id.localeCompare(b.id)
+  );
+}
+
+function isMissingRelation(err) {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '');
+  return code === '42P01' || code === 'PGRST205' || code === 'PGRST202' || /does not exist|could not find the (table|function)/i.test(msg);
+}
+
+/** 新官方題目的固定唯一 id：課題_時間戳_隨機碼 */
+export function newOfficialId(topicId) {
+  return `${topicId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function previewOfficialList() {
+  let list = lsRead(LS_OFFICIAL, null);
+  if (!Array.isArray(list)) {
+    list = bundledOfficial();
+    lsWrite(LS_OFFICIAL, list);
+  }
+  return list;
+}
+
+export const official = {
+  /**
+   * 讀取官方題庫。雲端模式下若尚未執行 SUPABASE_TEACHER_SETUP.sql（資料表不存在），
+   * 會自動退回使用程式內建的 officialCards.js，學生功能不受影響。
+   */
+  async load() {
+    if (isPreviewMode) {
+      await tick(40);
+      return { cards: previewOfficialList().map((c) => ({ ...c, source: 'official' })).sort(compareOfficial), fallback: false };
+    }
+    try {
+      const rows = await paginate(() =>
+        supabase
+          .from('official_cards')
+          .select('id,topic_id,question,answer,sort_order,created_at,updated_at')
+          .order('id', { ascending: true })
+      );
+      return { cards: rows.map(rowToOfficial).sort(compareOfficial), fallback: false };
+    } catch (err) {
+      if (isMissingRelation(err)) return { cards: bundledOfficial(), fallback: true };
+      throw err;
+    }
+  },
+
+  /** 批次新增；cards: [{ id, topicId, question, answer, sortOrder }] */
+  async insertMany(cards) {
+    if (!cards.length) return [];
+    const now = new Date().toISOString();
+    if (isPreviewMode) {
+      await tick(60);
+      const list = previewOfficialList();
+      const existing = new Set(list.map((c) => c.id));
+      const added = cards
+        .filter((c) => !existing.has(c.id))
+        .map((c) => ({ ...c, source: 'official', createdAt: now, updatedAt: now }));
+      lsWrite(LS_OFFICIAL, [...list, ...added]);
+      return added;
+    }
+    const inserted = [];
+    for (let i = 0; i < cards.length; i += 200) {
+      const chunk = cards.slice(i, i + 200).map((c) => ({
+        id: c.id,
+        topic_id: c.topicId,
+        question: c.question,
+        answer: c.answer,
+        sort_order: c.sortOrder ?? 0,
+      }));
+      const { data, error } = await supabase
+        .from('official_cards')
+        .insert(chunk)
+        .select('id,topic_id,question,answer,sort_order,created_at,updated_at');
+      if (error) throw error;
+      inserted.push(...data.map(rowToOfficial));
+    }
+    return inserted;
+  },
+
+  /** 編輯：保留原 id，學生進度不受影響 */
+  async update(id, { topicId, question, answer }) {
+    if (isPreviewMode) {
+      await tick(40);
+      const now = new Date().toISOString();
+      const list = previewOfficialList().map((c) =>
+        c.id === id ? { ...c, topicId, question, answer, updatedAt: now } : c
+      );
+      lsWrite(LS_OFFICIAL, list);
+      return list.find((c) => c.id === id);
+    }
+    const { data, error } = await supabase
+      .from('official_cards')
+      .update({ topic_id: topicId, question, answer })
+      .eq('id', id)
+      .select('id,topic_id,question,answer,sort_order,created_at,updated_at');
+    if (error) throw error;
+    if (!data?.length) throw new Error('沒有權限修改官方題目（請確認帳號已加入 teachers 名單）');
+    return rowToOfficial(data[0]);
+  },
+
+  async remove(id) {
+    if (isPreviewMode) {
+      await tick(40);
+      lsWrite(
+        LS_OFFICIAL,
+        previewOfficialList().filter((c) => c.id !== id)
+      );
+      return;
+    }
+    const { data, error } = await supabase.from('official_cards').delete().eq('id', id).select('id');
+    if (error) throw error;
+    if (!data?.length) throw new Error('沒有權限刪除官方題目（請確認帳號已加入 teachers 名單）');
+  },
+};
+
+// ============================================================
+//  老師後台 API
+// ============================================================
+
+// ---- 預覽模式示範學生（固定偽隨機，重新整理結果一致）----
+function seededValue(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h % 100;
+}
+
+const DEMO_STUDENTS = [
+  { id: 'demo-student-6a03', username: '6a03', regDaysAgo: 30, signInDaysAgo: 0 },
+  { id: 'demo-student-6b12', username: '6b12', regDaysAgo: 28, signInDaysAgo: 10 },
+  { id: 'demo-student-6c07', username: '6c07', regDaysAgo: 3, signInDaysAgo: 3 },
+];
+
+function buildPreviewTeacherData(currentUserId) {
+  const now = Date.now();
+  const day = 86400000;
+  const iso = (ms) => new Date(ms).toISOString();
+  const cards = previewOfficialList();
+  const excluded = lsRead(LS_EXCLUDED, {});
+
+  const students = [];
+  const progress = [];
+  const customCards = [];
+
+  // 3 位示範學生
+  DEMO_STUDENTS.forEach((s) => {
+    students.push({
+      id: s.id,
+      username: s.username,
+      createdAt: iso(now - s.regDaysAgo * day),
+      lastSignInAt: iso(now - s.signInDaysAgo * day),
+      isExcluded: !!excluded[s.id],
+    });
+  });
+  cards.forEach((c) => {
+    const a = seededValue(`a:${c.id}`);
+    if (a < 80) {
+      progress.push({
+        userId: 'demo-student-6a03',
+        cardId: c.id,
+        status: a < 60 ? 'mastered' : 'needs_review',
+        reviewCount: 1 + (a % 4),
+        lastReviewedAt: iso(now - (a % 48) * 3600000),
+      });
+    }
+    const b = seededValue(`b:${c.id}`);
+    if (b < 55) {
+      progress.push({
+        userId: 'demo-student-6b12',
+        cardId: c.id,
+        status: b < 25 ? 'mastered' : 'needs_review',
+        reviewCount: 1 + (b % 3),
+        lastReviewedAt: iso(now - 10 * day - b * 3600000),
+      });
+    }
+  });
+  customCards.push(
+    {
+      id: 'demo-custom-1',
+      userId: 'demo-student-6a03',
+      topicId: 'a_qin',
+      question: '秦朝推行郡縣制有何作用？',
+      answer: '- 加強中央集權\n- 防止地方割據\n- 官吏由中央任免，不得世襲',
+      createdAt: iso(now - 5 * day),
+      updatedAt: iso(now - 2 * day),
+    },
+    {
+      id: 'demo-custom-2',
+      userId: 'demo-student-6a03',
+      topicId: 'b_opium_war',
+      question: '虎門銷煙發生在哪一年？由誰主持？',
+      answer: '1839 年，由欽差大臣林則徐主持。',
+      createdAt: iso(now - 4 * day),
+      updatedAt: iso(now - 4 * day),
+    },
+    {
+      id: 'demo-custom-3',
+      userId: 'demo-student-6b12',
+      topicId: 'p2_confucius',
+      question: '孔子「有教無類」是甚麼意思？',
+      answer: '不論貧富貴賤、出身地域，人人都可以接受教育。',
+      createdAt: iso(now - 12 * day),
+      updatedAt: iso(now - 12 * day),
+    }
+  );
+
+  // 本機已註冊的其他預覽帳號（目前登入者視為老師，不列入）
+  const users = lsRead(LS_KEYS.users, {});
+  Object.entries(users).forEach(([email, rec]) => {
+    if (rec.id === currentUserId) return;
+    students.push({
+      id: rec.id,
+      username: toUsername(email),
+      createdAt: rec.createdAt || null,
+      lastSignInAt: null,
+      isExcluded: !!excluded[rec.id],
+    });
+    Object.entries(lsRead(LS_KEYS.progress(rec.id), {})).forEach(([cardId, e]) => {
+      progress.push({ userId: rec.id, cardId, status: e.status, reviewCount: e.reviewCount, lastReviewedAt: e.lastReviewedAt });
+    });
+    lsRead(LS_KEYS.custom(rec.id), []).forEach((c) => {
+      customCards.push({ ...c, userId: rec.id });
+    });
+  });
+
+  return { students, progress, customCards };
+}
+
+export const teacher = {
+  async isTeacher() {
+    if (isPreviewMode) return true; // 預覽模式模擬老師身份
+    const { data, error } = await supabase.rpc('is_teacher');
+    if (error) return false; // 未執行老師 SQL 時，一律視為非老師
+    return data === true;
+  },
+
+  /** 讀取全班資料（已自動排除老師帳號） */
+  async loadAll(currentUserId) {
+    if (isPreviewMode) {
+      await tick(120);
+      return buildPreviewTeacherData(currentUserId);
+    }
+    const [studentRows, progressRows, customRows] = await Promise.all([
+      paginate(() => supabase.rpc('teacher_get_students')),
+      paginate(() => supabase.rpc('teacher_get_all_progress')),
+      paginate(() => supabase.rpc('teacher_get_all_custom_cards')),
+    ]);
+    return {
+      students: studentRows.map((r) => ({
+        id: r.user_id,
+        username: r.username,
+        createdAt: r.created_at,
+        lastSignInAt: r.last_sign_in_at,
+        isExcluded: !!r.is_excluded,
+      })),
+      progress: progressRows.map((r) => ({
+        userId: r.user_id,
+        cardId: r.card_id,
+        status: r.status,
+        reviewCount: r.review_count ?? 0,
+        lastReviewedAt: r.last_reviewed_at,
+      })),
+      customCards: customRows.map((r) => ({
+        id: r.id,
+        userId: r.user_id,
+        topicId: r.topic_id,
+        question: r.question,
+        answer: r.answer,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      })),
+    };
+  },
+
+  /** 標記／取消標記測試帳號 */
+  async setExcluded(userId, excluded, note = '') {
+    if (isPreviewMode) {
+      await tick(40);
+      const map = lsRead(LS_EXCLUDED, {});
+      if (excluded) map[userId] = note || 'test';
+      else delete map[userId];
+      lsWrite(LS_EXCLUDED, map);
+      return;
+    }
+    if (excluded) {
+      const { error } = await supabase
+        .from('excluded_students')
+        .upsert({ user_id: userId, note }, { onConflict: 'user_id', ignoreDuplicates: true });
+      if (error) throw error;
+    } else {
+      const { error } = await supabase.from('excluded_students').delete().eq('user_id', userId);
+      if (error) throw error;
+    }
   },
 };

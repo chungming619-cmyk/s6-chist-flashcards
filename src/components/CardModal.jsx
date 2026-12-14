@@ -8,8 +8,10 @@ const MAX_A = 5000;
 /**
  * 新增／編輯自訂問答卡
  * card 為 null 時為新增模式；defaultTopicId 為預設選中的課題
+ * initial：新增模式下的預填內容（例如老師「收編」學生自訂卡）
+ * title / submitText：可覆寫彈窗標題及按鈕文字（老師後台共用）
  */
-export default function CardModal({ open, card, defaultTopicId, onClose, onSave }) {
+export default function CardModal({ open, card, initial, defaultTopicId, onClose, onSave, title, submitText, busy = false }) {
   const [topicId, setTopicId] = useState(defaultTopicId || TOPICS[0].id);
   const [question, setQuestion] = useState('');
   const [answer, setAnswer] = useState('');
@@ -17,11 +19,12 @@ export default function CardModal({ open, card, defaultTopicId, onClose, onSave 
 
   useEffect(() => {
     if (!open) return;
-    setTopicId(card?.topicId || defaultTopicId || TOPICS[0].id);
-    setQuestion(card?.question || '');
-    setAnswer(card?.answer || '');
+    const src = card || initial;
+    setTopicId(src?.topicId || defaultTopicId || TOPICS[0].id);
+    setQuestion(src?.question || '');
+    setAnswer(src?.answer || '');
     setErrors({});
-  }, [open, card, defaultTopicId]);
+  }, [open, card, initial, defaultTopicId]);
 
   const handleSubmit = (e) => {
     e?.preventDefault();
@@ -41,14 +44,14 @@ export default function CardModal({ open, card, defaultTopicId, onClose, onSave 
     <Modal
       open={open}
       onClose={onClose}
-      title={card ? '編輯自訂問答卡' : '新增自訂問答卡'}
+      title={title || (card ? '編輯自訂問答卡' : '新增自訂問答卡')}
       footer={
         <>
           <button type="button" className="btn-secondary" onClick={onClose}>
             取消
           </button>
-          <button type="submit" form="card-form" className="btn-primary">
-            {card ? '儲存修改' : '儲存卡片'}
+          <button type="submit" form="card-form" className="btn-primary" disabled={busy}>
+            {submitText || (card ? '儲存修改' : '儲存卡片')}
           </button>
         </>
       }

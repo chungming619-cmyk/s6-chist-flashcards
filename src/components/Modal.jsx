@@ -25,7 +25,7 @@ export default function Modal({ open, onClose, title, children, footer, size = '
 
   if (!open) return null;
 
-  const width = size === 'sm' ? 'sm:max-w-sm' : 'sm:max-w-lg';
+  const width = { sm: 'sm:max-w-sm', md: 'sm:max-w-lg', lg: 'sm:max-w-2xl', xl: 'sm:max-w-4xl' }[size] || 'sm:max-w-lg';
 
   // 以 portal 掛到 body，避免被 sticky／backdrop-filter 的父元素裁切
   return createPortal(

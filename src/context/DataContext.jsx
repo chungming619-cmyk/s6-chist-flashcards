@@ -1,7 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { officialCards } from '../data/officialCards';
 import { TOPICS, TOPIC_MAP } from '../data/curriculum';
-import { db, friendlyError, uuid } from '../lib/backend';
+import { db, official, friendlyError, uuid, newOfficialId } from '../lib/backend';
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
 
@@ -19,6 +18,8 @@ export function DataProvider({ children }) {
 
   const [progress, setProgress] = useState({});
   const [customCards, setCustomCards] = useState([]);
+  const [officialCards, setOfficialCards] = useState([]);
+  const [officialFallback, setOfficialFallback] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -32,17 +33,21 @@ export function DataProvider({ children }) {
     if (!uid) {
       setProgress({});
       setCustomCards([]);
+      setOfficialCards([]);
       setLoading(false);
       return;
     }
     let active = true;
     setLoading(true);
     setLoadError(null);
-    db.loadAll(uid)
-      .then(({ progress: p, customCards: c }) => {
+    // 官方題庫（雲端 official_cards）與學生個人資料同時載入
+    Promise.all([db.loadAll(uid), official.load()])
+      .then(([{ progress: p, customCards: c }, off]) => {
         if (!active) return;
         setProgress(p);
         setCustomCards(c);
+        setOfficialCards(off.cards);
+        setOfficialFallback(off.fallback);
       })
       .catch((err) => active && setLoadError(friendlyError(err)))
       .finally(() => active && setLoading(false));
@@ -58,7 +63,7 @@ export function DataProvider({ children }) {
     // 自訂卡片若所屬課題已不存在，則略過
     const validCustom = customCards.filter((c) => TOPIC_MAP[c.topicId]);
     return [...officialCards, ...validCustom];
-  }, [customCards]);
+  }, [officialCards, customCards]);
 
   const cardMap = useMemo(() => Object.fromEntries(allCards.map((c) => [c.id, c])), [allCards]);
 
@@ -202,7 +207,76 @@ export function DataProvider({ children }) {
     [uid, notify]
   );
 
+  // ---------- 官方題庫管理（只限老師；RLS 會在伺服器端再次把關）----------
+  const officialRef = useRef(officialCards);
+  officialRef.current = officialCards;
+
+  const nextSortOrder = (topicId) =>
+    officialRef.current.filter((c) => c.topicId === topicId).reduce((m, c) => Math.max(m, c.sortOrder ?? 0), 0) + 1;
+
+  /** 新增一張或多張官方題目；items: [{ topicId, question, answer }] */
+  const addOfficialCards = useCallback(
+    async (items) => {
+      const counters = {};
+      const cards = items.map((item, i) => {
+        counters[item.topicId] = counters[item.topicId] ?? nextSortOrder(item.topicId);
+        const sortOrder = counters[item.topicId]++;
+        return {
+          id: `${newOfficialId(item.topicId)}${items.length > 1 ? `_${i + 1}` : ''}`,
+          topicId: item.topicId,
+          question: item.question,
+          answer: item.answer,
+          sortOrder,
+        };
+      });
+      try {
+        const inserted = await official.insertMany(cards);
+        setOfficialCards((list) => [...list, ...inserted]);
+        notify(inserted.length > 1 ? `已新增 ${inserted.length} 張官方問答卡` : '已新增官方問答卡');
+        return inserted;
+      } catch (err) {
+        notify(`未能新增官方題目：${friendlyError(err)}`, 'error');
+        throw err;
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [notify]
+  );
+
+  const updateOfficialCard = useCallback(
+    async (id, fields) => {
+      try {
+        const updated = await official.update(id, fields);
+        setOfficialCards((list) => list.map((c) => (c.id === id ? { ...c, ...updated, source: 'official' } : c)));
+        notify('已更新官方問答卡');
+      } catch (err) {
+        notify(`未能更新官方題目：${friendlyError(err)}`, 'error');
+        throw err;
+      }
+    },
+    [notify]
+  );
+
+  const deleteOfficialCard = useCallback(
+    async (id) => {
+      try {
+        await official.remove(id);
+        setOfficialCards((list) => list.filter((c) => c.id !== id));
+        notify('已刪除官方問答卡');
+      } catch (err) {
+        notify(`未能刪除官方題目：${friendlyError(err)}`, 'error');
+        throw err;
+      }
+    },
+    [notify]
+  );
+
   const value = {
+    officialCards,
+    officialFallback,
+    addOfficialCards,
+    updateOfficialCard,
+    deleteOfficialCard,
     loading,
     loadError,
     reload,

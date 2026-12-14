@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { Loader2, AlertTriangle } from 'lucide-react';
 import { useAuth } from './context/AuthContext';
 import { useData } from './context/DataContext';
@@ -8,6 +9,7 @@ import PreviewBanner from './components/PreviewBanner';
 import AuthPage from './pages/AuthPage';
 import Dashboard from './pages/Dashboard';
 import StudyPage from './pages/StudyPage';
+import TeacherPage from './pages/TeacherPage';
 
 function FullScreenLoader({ text = '載入中…' }) {
   return (
@@ -19,9 +21,14 @@ function FullScreenLoader({ text = '載入中…' }) {
 }
 
 export default function App() {
-  const { user, initializing } = useAuth();
+  const { user, initializing, isTeacher } = useAuth();
   const { loading, loadError, reload } = useData();
   const [route, navigate] = useHashRoute();
+
+  // 非老師帳號手動輸入 #/teacher → 即時導回主頁
+  useEffect(() => {
+    if (route.name === 'teacher' && user && isTeacher === false) navigate('/');
+  }, [route.name, user, isTeacher, navigate]);
 
   let content;
   if (initializing) {
@@ -41,6 +48,8 @@ export default function App() {
         </button>
       </div>
     );
+  } else if (route.name === 'teacher') {
+    content = isTeacher ? <TeacherPage navigate={navigate} /> : <FullScreenLoader text="正在確認老師權限…" />;
   } else if (route.name === 'topic' && getTopic(route.topicId)) {
     content = <StudyPage key={route.topicId} mode="topic" topicId={route.topicId} navigate={navigate} />;
   } else if (route.name === 'review') {

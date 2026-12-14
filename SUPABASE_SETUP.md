@@ -130,3 +130,22 @@ npm run dev
 | 顯示「嘗試次數過多」 | 到 **Authentication → Rate Limits** 調高上限 |
 | 部署後仍顯示「本地預覽模式」 | 檢查 GitHub Secrets 名稱是否完全正確（區分大小寫），然後重新執行 workflow |
 | 登入後顯示「未能載入溫習紀錄」 | 確認已執行 `SUPABASE_SETUP.sql`；如專案被暫停，到後台按 Restore |
+
+---
+
+## 老師後台設定（線上管理官方題庫＋全班進度檢視）
+
+完成上述基本設定後，如要啟用「老師後台（`#/teacher`）」及雲端官方題庫：
+
+1. **先在網站註冊老師帳號**：打開網站，點選「新同學註冊」，建立老師帳號 **`cmchan`**（系統會自動存成 `cmchan@s6hist.local`）。
+2. **執行老師 SQL**：前往 Supabase 後台 → **SQL Editor** → **New query**，貼上 [`SUPABASE_TEACHER_SETUP.sql`](./SUPABASE_TEACHER_SETUP.sql) 全部內容並按 **Run**。
+   - 腳本可重複執行，不會覆蓋既有題目或影響學生的 `user_progress`／`custom_cards` 紀錄。
+   - 會自動建立 `teachers`、`official_cards`、`excluded_students` 三個資料表與 4 個老師專用安全函式，並將原本 28 張示範題原 ID 遷移至 `official_cards`。
+3. **驗證結果**：在 SQL Editor 執行以下查詢確認設定成功：
+   ```sql
+   select
+     (select count(*) from public.teachers) as teacher_count,
+     (select count(*) from public.official_cards) as official_card_count;
+   ```
+   應見到 `teacher_count = 1` 及 `official_card_count = 28`。
+4. **登入檢查**：以 `cmchan` 登入網站，頂部導覽列會出現「老師後台」按鈕；用一般學生帳號登入則不會出現該按鈕，手動進入 `#/teacher` 亦會即時跳回主頁。
